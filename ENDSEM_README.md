@@ -78,6 +78,20 @@ Outputs:
 - errors introduced by the ensemble
 - McNemar test statistic and p-value
 
+## Additional research analyses
+
+### 5. Locked-test evaluation
+
+After the ensemble weight and architecture are frozen using the development validation set, evaluate the final ResNet50, EfficientNetB2-CBAM, and ensemble on the untouched Testing folder. Do not tune anything using those test results.
+
+### 6. Robustness testing
+
+For the final model, evaluate controlled image perturbations such as mild Gaussian noise, blur, contrast variation, and small rotations. Report accuracy and macro-F1 degradation relative to clean testing data.
+
+### 7. Explainability
+
+Generate Grad-CAM examples for correctly classified and misclassified test images, with special attention to the current meningioma weakness.
+
 ## Important methodological rule
 
 The current scripts use the existing 80:20 development split so that the new model can be compared quickly against the mid-semester implementation.
