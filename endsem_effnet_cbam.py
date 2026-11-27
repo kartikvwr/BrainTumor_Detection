@@ -16,10 +16,6 @@ from tensorflow.keras.layers import (
     Dropout,
     BatchNormalization,
     Conv2D,
-    Multiply,
-    Reshape,
-    Concatenate,
-    Lambda,
 )
 from tensorflow.keras.models import Model
 from tensorflow.keras.optimizers import Adam
@@ -34,14 +30,8 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
 )
 
-# ============================================================
-# END-SEMESTER EXPERIMENT
-# EfficientNetB2 + CBAM
-# ============================================================
-
 print("[INFO] TensorFlow version:", tf.__version__)
 
-# GPU setup
 gpus = tf.config.list_physical_devices("GPU")
 if gpus:
     try:
@@ -57,13 +47,18 @@ else:
 # CONFIG
 # ============================================================
 
-DATASET_PATH = "dataset"
+# Set this in Colab before running:
+# %env BT_DATASET_ROOT=/content/drive/MyDrive/btdataset
+DATASET_ROOT = os.environ.get("BT_DATASET_ROOT", "dataset")
 
-# EfficientNetB2 default resolution is 260x260.
+TRAIN_ROOT = os.path.join(DATASET_ROOT, "Training")
+TEST_ROOT = os.path.join(DATASET_ROOT, "Testing")
+
 IMG_SIZE = (260, 260)
-
 BATCH_SIZE = 32
-EPOCHS = 35
+
+HEAD_EPOCHS = 8
+FINETUNE_EPOCHS = 35
 
 HEAD_LR = 1e-3
 FINETUNE_LR = 1e-5
@@ -85,8 +80,11 @@ CLASS_NAMES = sorted(CLASSES_OF_INTEREST)
 # DATA LOADING
 # ============================================================
 
-def load_and_filter_data(data_dir):
-    print(f"[STATUS] Scanning: {data_dir}")
+def load_class_folders(data_dir):
+    if not os.path.isdir(data_dir):
+        raise FileNotFoundError(
+            f"Dataset directory not found: {data_dir}"
+        )
 
     filepaths = []
     labels = []
@@ -94,23 +92,25 @@ def load_and_filter_data(data_dir):
     for root, _, files in os.walk(data_dir):
         folder_name = os.path.basename(root)
 
-        if folder_name in CLASSES_OF_INTEREST:
-            for file in files:
-                if file.lower().endswith((".jpg", ".jpeg", ".png")):
-                    filepaths.append(os.path.join(root, file))
-                    labels.append(folder_name)
+        if folder_name not in CLASSES_OF_INTEREST:
+            continue
+
+        for file in files:
+            if file.lower().endswith((".jpg", ".jpeg", ".png")):
+                filepaths.append(os.path.join(root, file))
+                labels.append(folder_name)
 
     df = pd.DataFrame({
         "filepath": filepaths,
         "label": labels
     })
 
-    if len(df) == 0:
+    if df.empty:
         raise RuntimeError(
-            "No images found. Check DATASET_PATH and folder names."
+            f"No target-class images found under: {data_dir}"
         )
 
-    print("[SUCCESS] Dataset loaded:", len(df), "images")
+    print(f"[SUCCESS] Loaded {len(df)} target-class images from {data_dir}")
     print(df["label"].value_counts())
 
     return df
@@ -121,15 +121,6 @@ def load_and_filter_data(data_dir):
 # ============================================================
 
 class CBAM(tf.keras.layers.Layer):
-    """
-    Convolutional Block Attention Module.
-
-    The layer applies:
-      1. Channel attention
-      2. Spatial attention
-
-    to the final convolutional feature map.
-    """
 
     def __init__(
         self,
@@ -138,62 +129,47 @@ class CBAM(tf.keras.layers.Layer):
         **kwargs
     ):
         super().__init__(**kwargs)
-
         self.reduction_ratio = reduction_ratio
         self.spatial_kernel_size = spatial_kernel_size
 
     def build(self, input_shape):
-
         channels = int(input_shape[-1])
         hidden_units = max(channels // self.reduction_ratio, 1)
 
-        # Shared MLP for channel attention.
         self.channel_mlp_1 = Dense(
             hidden_units,
             activation="relu",
-            name="channel_mlp_1",
+            name="channel_mlp_1"
         )
 
         self.channel_mlp_2 = Dense(
             channels,
             activation=None,
-            name="channel_mlp_2",
+            name="channel_mlp_2"
         )
 
-        # Spatial attention receives:
-        # mean-pooled map + max-pooled map.
         self.spatial_conv = Conv2D(
             filters=1,
             kernel_size=self.spatial_kernel_size,
             padding="same",
             activation="sigmoid",
-            name="spatial_attention_conv",
+            name="spatial_attention_conv"
         )
 
         super().build(input_shape)
 
     def call(self, inputs):
-
-        # ----------------------------------------------------
-        # 1. CHANNEL ATTENTION
-        # ----------------------------------------------------
-
+        # Channel attention
         avg_pool = tf.reduce_mean(
-            inputs,
-            axis=[1, 2],
-            keepdims=False,
+            inputs, axis=[1, 2], keepdims=False
         )
-
         max_pool = tf.reduce_max(
-            inputs,
-            axis=[1, 2],
-            keepdims=False,
+            inputs, axis=[1, 2], keepdims=False
         )
 
         avg_out = self.channel_mlp_2(
             self.channel_mlp_1(avg_pool)
         )
-
         max_out = self.channel_mlp_2(
             self.channel_mlp_1(max_pool)
         )
@@ -209,42 +185,29 @@ class CBAM(tf.keras.layers.Layer):
                 1,
                 1,
                 tf.shape(inputs)[-1],
-            ],
+            ]
         )
 
         x = inputs * channel_attention
 
-        # ----------------------------------------------------
-        # 2. SPATIAL ATTENTION
-        # ----------------------------------------------------
-
+        # Spatial attention
         avg_spatial = tf.reduce_mean(
-            x,
-            axis=-1,
-            keepdims=True,
+            x, axis=-1, keepdims=True
         )
-
         max_spatial = tf.reduce_max(
-            x,
-            axis=-1,
-            keepdims=True,
+            x, axis=-1, keepdims=True
         )
 
         spatial_descriptor = tf.concat(
-            [
-                avg_spatial,
-                max_spatial,
-            ],
-            axis=-1,
+            [avg_spatial, max_spatial],
+            axis=-1
         )
 
         spatial_attention = self.spatial_conv(
             spatial_descriptor
         )
 
-        x = x * spatial_attention
-
-        return x
+        return x * spatial_attention
 
 
 # ============================================================
@@ -252,98 +215,105 @@ class CBAM(tf.keras.layers.Layer):
 # ============================================================
 
 def build_model(num_classes):
-
     print("[STATUS] Loading EfficientNetB2...")
 
     base_model = EfficientNetB2(
         weights="imagenet",
         include_top=False,
-        input_shape=(IMG_SIZE[0], IMG_SIZE[1], 3),
+        input_shape=(IMG_SIZE[0], IMG_SIZE[1], 3)
     )
 
-    # Phase 1: frozen backbone.
     base_model.trainable = False
 
     x = base_model.output
 
-    # New end-sem contribution.
     x = CBAM(
         reduction_ratio=8,
         spatial_kernel_size=7,
-        name="cbam",
+        name="cbam"
     )(x)
 
     x = GlobalAveragePooling2D(name="gap")(x)
-
     x = BatchNormalization(name="head_bn")(x)
 
     x = Dense(
         512,
         activation="relu",
         kernel_regularizer=l2(0.005),
-        name="dense_512",
+        name="dense_512"
     )(x)
 
     x = Dropout(
         0.5,
-        name="dropout_512",
+        name="dropout_512"
     )(x)
 
     x = Dense(
         256,
         activation="relu",
         kernel_regularizer=l2(0.005),
-        name="dense_256",
+        name="dense_256"
     )(x)
 
     x = Dropout(
         0.4,
-        name="dropout_256",
+        name="dropout_256"
     )(x)
 
     outputs = Dense(
         num_classes,
         activation="softmax",
         dtype="float32",
-        name="classifier",
+        name="classifier"
     )(x)
 
     model = Model(
         inputs=base_model.input,
         outputs=outputs,
-        name="EfficientNetB2_CBAM",
+        name="EfficientNetB2_CBAM"
     )
 
     return model, base_model
 
 
-# ============================================================
-# MAIN
-# ============================================================
-
 def main():
+    print("\n[INFO] Training root:", TRAIN_ROOT)
+    print("[INFO] Locked test root:", TEST_ROOT)
 
-    # --------------------------------------------------------
-    # 1. Dataset
-    # --------------------------------------------------------
-
-    df = load_and_filter_data(DATASET_PATH)
+    # IMPORTANT:
+    # Only Training is used for model development.
+    # Testing remains untouched until the final evaluation.
+    full_train_df = load_class_folders(TRAIN_ROOT)
 
     train_df, val_df = train_test_split(
-        df,
+        full_train_df,
         test_size=0.20,
         shuffle=True,
         random_state=SEED,
-        stratify=df["label"],
+        stratify=full_train_df["label"]
     )
 
-    print("
-[INFO] Training images:", len(train_df))
-    print("[INFO] Validation images:", len(val_df))
+    train_df = train_df.reset_index(drop=True)
+    val_df = val_df.reset_index(drop=True)
 
-    # --------------------------------------------------------
-    # 2. Generators
-    # --------------------------------------------------------
+    # Save the exact development validation set.
+    val_df.to_csv(
+        "efficientnet_cbam_val_index.csv",
+        index=False
+    )
+
+    # Save the untouched official test index for later.
+    test_df = load_class_folders(TEST_ROOT)
+    test_df = test_df.reset_index(drop=True)
+
+    test_df.to_csv(
+        "locked_test_index.csv",
+        index=False
+    )
+
+    print("\n[INFO] Development train images:", len(train_df))
+    print("[INFO] Development validation images:", len(val_df))
+    print("[INFO] Locked test images:", len(test_df))
 
     train_datagen = ImageDataGenerator(
         rotation_range=15,
@@ -352,9 +322,7 @@ def main():
         zoom_range=0.1,
         horizontal_flip=True,
         brightness_range=[0.8, 1.2],
-        fill_mode="nearest",
-        # EfficientNet performs its own input rescaling.
-        # Keep images in [0,255].
+        fill_mode="nearest"
     )
 
     val_datagen = ImageDataGenerator()
@@ -367,7 +335,7 @@ def main():
         batch_size=BATCH_SIZE,
         class_mode="categorical",
         shuffle=True,
-        seed=SEED,
+        seed=SEED
     )
 
     val_generator = val_datagen.flow_from_dataframe(
@@ -377,29 +345,19 @@ def main():
         target_size=IMG_SIZE,
         batch_size=BATCH_SIZE,
         class_mode="categorical",
-        shuffle=False,
+        shuffle=False
     )
-
-    # --------------------------------------------------------
-    # 3. Build
-    # --------------------------------------------------------
 
     model, base_model = build_model(
         num_classes=len(CLASS_NAMES)
     )
 
-    # --------------------------------------------------------
-    # 4. Phase 1: Frozen backbone
-    # --------------------------------------------------------
-
     model.compile(
-        optimizer=Adam(
-            learning_rate=HEAD_LR
-        ),
+        optimizer=Adam(learning_rate=HEAD_LR),
         loss=tf.keras.losses.CategoricalCrossentropy(
             label_smoothing=0.1
         ),
-        metrics=["accuracy"],
+        metrics=["accuracy"]
     )
 
     callbacks = [
@@ -408,231 +366,156 @@ def main():
             monitor="val_accuracy",
             save_best_only=True,
             mode="max",
-            verbose=1,
+            verbose=1
         ),
         ReduceLROnPlateau(
             monitor="val_loss",
             factor=0.5,
             patience=2,
             min_lr=1e-7,
-            verbose=1,
+            verbose=1
         ),
         EarlyStopping(
             monitor="val_accuracy",
             patience=5,
             mode="max",
             restore_best_weights=True,
-            verbose=1,
-        ),
+            verbose=1
+        )
     ]
 
-    print("
-========================================")
+    print("\n========================================")
     print("PHASE 1 — FROZEN EFFICIENTNETB2")
     print("========================================")
 
-    history_head = model.fit(
+    model.fit(
         train_generator,
         validation_data=val_generator,
-        epochs=8,
-        callbacks=callbacks,
+        epochs=HEAD_EPOCHS,
+        callbacks=callbacks
     )
 
-    # --------------------------------------------------------
-    # 5. Phase 2: Fine-tuning
-    # --------------------------------------------------------
-
-    print("
-========================================")
+    print("\n========================================")
     print("PHASE 2 — FINE-TUNING")
     print("========================================")
 
     base_model.trainable = True
 
-    # Unfreeze only the final ~80 backbone layers.
-    # This keeps training manageable while allowing
-    # MRI-domain adaptation.
+    # Unfreeze final ~80 backbone layers.
     for layer in base_model.layers[:-80]:
         layer.trainable = False
 
-    # BatchNorm layers remain frozen for stable transfer learning.
+    # Keep BatchNorm frozen for stable transfer learning.
     for layer in base_model.layers:
-        if isinstance(
-            layer,
-            tf.keras.layers.BatchNormalization
-        ):
+        if isinstance(layer, tf.keras.layers.BatchNormalization):
             layer.trainable = False
 
     model.compile(
-        optimizer=Adam(
-            learning_rate=FINETUNE_LR
-        ),
+        optimizer=Adam(learning_rate=FINETUNE_LR),
         loss=tf.keras.losses.CategoricalCrossentropy(
             label_smoothing=0.1
         ),
-        metrics=["accuracy"],
+        metrics=["accuracy"]
     )
 
-    history_finetune = model.fit(
+    model.fit(
         train_generator,
         validation_data=val_generator,
-        epochs=EPOCHS,
-        callbacks=callbacks,
+        epochs=FINETUNE_EPOCHS,
+        callbacks=callbacks
     )
-
-    # --------------------------------------------------------
-    # 6. Save best model
-    # --------------------------------------------------------
 
     best_model = tf.keras.models.load_model(
         BEST_MODEL_NAME,
-        custom_objects={
-            "CBAM": CBAM
-        },
+        custom_objects={"CBAM": CBAM}
     )
 
     best_model.save(MODEL_NAME)
 
-    print(
-        f"
-[SAVED] {MODEL_NAME}"
-    )
+    print(f"\n[SAVED] {MODEL_NAME}")
 
-    # --------------------------------------------------------
-    # 7. Evaluation
-    # --------------------------------------------------------
-
-    print("
-========================================")
-    print("VALIDATION EVALUATION")
+    # Development validation evaluation only.
+    print("\n========================================")
+    print("DEVELOPMENT VALIDATION EVALUATION")
     print("========================================")
 
     val_generator.reset()
 
     y_prob = best_model.predict(
         val_generator,
-        verbose=1,
+        verbose=1
     )
 
-    y_pred = np.argmax(
-        y_prob,
-        axis=1,
-    )
-
+    y_pred = np.argmax(y_prob, axis=1)
     y_true = val_generator.classes
 
-    accuracy = accuracy_score(
-        y_true,
-        y_pred,
-    )
+    accuracy = accuracy_score(y_true, y_pred)
 
     precision, recall, f1, _ = (
         precision_recall_fscore_support(
             y_true,
             y_pred,
             average="macro",
-            zero_division=0,
+            zero_division=0
         )
     )
 
-    print(
-        f"
-Accuracy       : {accuracy * 100:.2f}%"
-    )
-    print(
-        f"Macro Precision: {precision * 100:.2f}%"
-    )
-    print(
-        f"Macro Recall   : {recall * 100:.2f}%"
-    )
-    print(
-        f"Macro F1       : {f1 * 100:.2f}%"
-    )
+    print(f"\nAccuracy       : {accuracy * 100:.2f}%")
+    print(f"Macro Precision: {precision * 100:.2f}%")
+    print(f"Macro Recall   : {recall * 100:.2f}%")
+    print(f"Macro F1       : {f1 * 100:.2f}%")
 
-    print("
-Classification Report:
-")
-
+    print("\nClassification Report:\n")
     print(
         classification_report(
             y_true,
             y_pred,
             target_names=CLASS_NAMES,
-            digits=4,
+            digits=4
         )
     )
 
-    # --------------------------------------------------------
-    # 8. Confusion Matrix
-    # --------------------------------------------------------
-
-    cm = confusion_matrix(
-        y_true,
-        y_pred,
-    )
+    cm = confusion_matrix(y_true, y_pred)
 
     plt.figure(figsize=(7, 6))
-
     sns.heatmap(
         cm,
         annot=True,
         fmt="d",
         cmap="Blues",
         xticklabels=CLASS_NAMES,
-        yticklabels=CLASS_NAMES,
+        yticklabels=CLASS_NAMES
     )
-
     plt.title(
-        "EfficientNetB2 + CBAM — Confusion Matrix"
+        "EfficientNetB2 + CBAM — Development Validation"
     )
-
     plt.xlabel("Predicted")
     plt.ylabel("Actual")
-
     plt.tight_layout()
-
     plt.savefig(
         "efficientnet_cbam_confusion_matrix.png",
-        dpi=200,
+        dpi=200
     )
-
-    plt.show()
     plt.close()
-
-    # --------------------------------------------------------
-    # 9. Save probabilities for ensemble
-    # --------------------------------------------------------
 
     np.save(
         "efficientnet_cbam_val_probabilities.npy",
-        y_prob,
+        y_prob
     )
 
     np.save(
         "efficientnet_cbam_val_predictions.npy",
-        y_pred,
+        y_pred
     )
 
     np.save(
         "efficientnet_cbam_val_true.npy",
-        y_true,
+        y_true
     )
 
-    # Save exact validation order.
-    val_df = val_df.reset_index(drop=True)
-
-    val_df.to_csv(
-        "efficientnet_cbam_val_index.csv",
-        index=False,
-    )
-
+    print("\n[DONE] EfficientNetB2 + CBAM training complete.")
     print(
-        "
-[SAVED] efficientnet_cbam_val_probabilities.npy"
-    )
-
-    print(
-        "[DONE] EfficientNetB2 + CBAM experiment complete."
+        "[INFO] The Testing folder has NOT been used for model selection."
     )
 
 
