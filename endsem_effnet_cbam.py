@@ -55,10 +55,10 @@ TRAIN_ROOT = os.path.join(DATASET_ROOT, "Training")
 TEST_ROOT = os.path.join(DATASET_ROOT, "Testing")
 
 IMG_SIZE = (260, 260)
-BATCH_SIZE = 32
+BATCH_SIZE = 64
 
-HEAD_EPOCHS = 8
-FINETUNE_EPOCHS = 35
+HEAD_EPOCHS = 3
+FINETUNE_EPOCHS = 15
 
 HEAD_LR = 1e-3
 FINETUNE_LR = 1e-5
@@ -401,8 +401,8 @@ def main():
 
     base_model.trainable = True
 
-    # Unfreeze final ~80 backbone layers.
-    for layer in base_model.layers[:-80]:
+    # Unfreeze final ~50 backbone layers.
+    for layer in base_model.layers[:-50]:
         layer.trainable = False
 
     # Keep BatchNorm frozen for stable transfer learning.
