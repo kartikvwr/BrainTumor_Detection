@@ -1,45 +1,32 @@
 import os
 import hashlib
 from pathlib import Path
-
 import pandas as pd
 
-# ============================================================
-# DATASET DUPLICATE AUDIT
-#
-# Run this BEFORE creating the final train/validation/test split.
-#
-# This checks:
-#   1. Exact duplicate files using MD5
-#   2. Duplicate content with different filenames
-#
-# It does NOT claim to detect all near-duplicates.
-# A perceptual-hash audit can be added later if needed.
-# ============================================================
-
-DATASET_PATH = Path("dataset")
+# Set in Colab:
+# %env BT_DATASET_ROOT=/content/drive/MyDrive/btdataset
+DATASET_ROOT = Path(
+    os.environ.get("BT_DATASET_ROOT", "dataset")
+)
 
 CLASS_NAMES = {
     "glioma_tumor",
     "meningioma_tumor",
-    "pituitary_tumor",
+    "pituitary_tumor"
 }
 
 VALID_EXTENSIONS = {
     ".jpg",
     ".jpeg",
-    ".png",
+    ".png"
 }
 
 
 def md5(filepath):
-
     digest = hashlib.md5()
 
     with open(filepath, "rb") as f:
-
         while True:
-
             chunk = f.read(1024 * 1024)
 
             if not chunk:
@@ -52,14 +39,14 @@ def md5(filepath):
 
 def main():
 
-    if not DATASET_PATH.exists():
+    if not DATASET_ROOT.exists():
         raise FileNotFoundError(
-            f"Dataset directory not found: {DATASET_PATH}"
+            f"Dataset root not found: {DATASET_ROOT}"
         )
 
     records = []
 
-    for root, _, files in os.walk(DATASET_PATH):
+    for root, _, files in os.walk(DATASET_ROOT):
 
         folder = os.path.basename(root)
 
@@ -75,11 +62,11 @@ def main():
 
             records.append({
                 "filepath": str(path),
-                "label": folder,
+                "label": folder
             })
 
     print(
-        f"[INFO] Images scanned: {len(records)}"
+        f"[INFO] Target-class images scanned: {len(records)}"
     )
 
     rows = []
@@ -87,13 +74,11 @@ def main():
     for i, record in enumerate(records, start=1):
 
         if i % 250 == 0:
-            print(
-                f"[INFO] Hashed {i}/{len(records)}"
-            )
+            print(f"[INFO] Hashed {i}/{len(records)}")
 
         rows.append({
             **record,
-            "md5": md5(record["filepath"]),
+            "md5": md5(record["filepath"])
         })
 
     df = pd.DataFrame(rows)
@@ -102,7 +87,7 @@ def main():
         df[
             df.duplicated(
                 subset=["md5"],
-                keep=False,
+                keep=False
             )
         ]
         .sort_values("md5")
@@ -114,7 +99,6 @@ def main():
         print(
             "\nRESULT: No exact duplicate image files found."
         )
-
         return
 
     print(
@@ -130,26 +114,12 @@ def main():
 
     duplicates.to_csv(
         "dataset_exact_duplicates.csv",
-        index=False,
+        index=False
     )
 
     print(
         "\n[SAVED] dataset_exact_duplicates.csv"
     )
-
-    # Report duplicate groups.
-    groups = (
-        duplicates
-        .groupby("md5")
-        .size()
-        .sort_values(ascending=False)
-    )
-
-    print(
-        "\nDuplicate group sizes:"
-    )
-
-    print(groups)
 
 
 if __name__ == "__main__":
