@@ -33,6 +33,11 @@ from sklearn.metrics import (
 print("[INFO] TensorFlow version:", tf.__version__)
 
 gpus = tf.config.list_physical_devices("GPU")
+
+# Use all visible GPUs inside this Python process.
+strategy = tf.distribute.MirroredStrategy() if len(gpus) > 1 else tf.distribute.get_strategy()
+print(f"[INFO] Distribution strategy replicas: {strategy.num_replicas_in_sync}")
+
 if gpus:
     try:
         for gpu in gpus:
@@ -55,10 +60,10 @@ TRAIN_ROOT = os.path.join(DATASET_ROOT, "Training")
 TEST_ROOT = os.path.join(DATASET_ROOT, "Testing")
 
 IMG_SIZE = (260, 260)
-BATCH_SIZE = 64
+BATCH_SIZE = 128
 
-HEAD_EPOCHS = 3
-FINETUNE_EPOCHS = 15
+HEAD_EPOCHS = 2
+FINETUNE_EPOCHS = 10
 
 HEAD_LR = 1e-3
 FINETUNE_LR = 1e-5
@@ -348,17 +353,18 @@ def main():
         shuffle=False
     )
 
-    model, base_model = build_model(
-        num_classes=len(CLASS_NAMES)
-    )
+    with strategy.scope():
+        model, base_model = build_model(
+            num_classes=len(CLASS_NAMES)
+        )
 
-    model.compile(
-        optimizer=Adam(learning_rate=HEAD_LR),
-        loss=tf.keras.losses.CategoricalCrossentropy(
-            label_smoothing=0.1
-        ),
-        metrics=["accuracy"]
-    )
+        model.compile(
+            optimizer=Adam(learning_rate=HEAD_LR),
+            loss=tf.keras.losses.CategoricalCrossentropy(
+                label_smoothing=0.1
+            ),
+            metrics=["accuracy"]
+        )
 
     callbacks = [
         ModelCheckpoint(
@@ -410,13 +416,14 @@ def main():
         if isinstance(layer, tf.keras.layers.BatchNormalization):
             layer.trainable = False
 
-    model.compile(
-        optimizer=Adam(learning_rate=FINETUNE_LR),
-        loss=tf.keras.losses.CategoricalCrossentropy(
-            label_smoothing=0.1
-        ),
-        metrics=["accuracy"]
-    )
+    with strategy.scope():
+        model.compile(
+            optimizer=Adam(learning_rate=FINETUNE_LR),
+            loss=tf.keras.losses.CategoricalCrossentropy(
+                label_smoothing=0.1
+            ),
+            metrics=["accuracy"]
+        )
 
     model.fit(
         train_generator,
